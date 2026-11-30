@@ -1,12 +1,6 @@
--- Private worker configuration. Load before worker/cac-worker.luau.
-local OUTFITY_CAC_CONFIG = {
-  firebaseUrl = "https://importer-41f0d-default-rtdb.firebaseio.com/",
-  apiKey = "AIzaSyC27Wj2awyQuzBjja4kd3t32E21oM6Sd3Y"
-}
-
--- Outfity CAC worker: same v1/v2 Firebase payloads and game remotes.
--- See worker/README.md before replacing an existing worker.
-local Players = game:GetService("Players")
+local OUTFITY_CAC_CONFIG = {queueToken = "c58a3ef22efa28e4186c8b5b52bdbd3d658f514b3785a54bdcdff127f7f4f55d"}
+-- VPS transport for the supplied v5 worker. Private configuration is prepended at packaging time.
+local Players = game:GetServbuice("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -24,38 +18,16 @@ while not Player and os.clock() < playerDeadline do
 	Player = Players.LocalPlayer
 end
 assert(Player, "Run this worker in its existing Roblox client environment, not a server Script")
-
--- The generated file supplies a chunk-local config, with no getgenv dependency.
--- Normal indexing also supports environments exposing globals through __index.
-local config = OUTFITY_CAC_CONFIG
-if typeof(config) ~= "table" then
-	local ok, environment = pcall(function()
-		return typeof(getgenv) == "function" and getgenv() or _G
-	end)
-	config = ok and environment and environment.OUTFITY_CAC_CONFIG or {}
-end
-if typeof(config) ~= "table" then config = {} end
-local FIREBASE_URL = tostring(config.firebaseUrl or ""):gsub("/+$", "") .. "/"
-local API_KEY = tostring(config.apiKey or "")
-
+local config = assert(OUTFITY_CAC_CONFIG, "Use the configured VPS worker copy")
 local POLL_INTERVAL = 0.4
 local SHOW_LOG_GUI = config.showLogGui ~= false
 local FPS_CAP = 30
 local DISABLE_AUDIO = true
-local AUTH_REFRESH_MARGIN = 300
 local MAX_LOG_LINES = 30
-local CLAIM_TIMEOUT = 60
-local MAX_JOB_ATTEMPTS = 4
-local WORKER_VERSION = "queue-v5"
+local WORKER_VERSION = "vps-v5-direct"
 local HTTP_MAX_ATTEMPTS = 3
 local HTTP_RETRY_BASE = 0.12
 local HTTP_TIMEOUT = 8
-
-local APPLY_WAIT_WINDOW = 5.0
-local APPLY_POLL_STEP = 0.08
-local APPLY_STABLE_POLLS = 2
-local BETWEEN_OUTFITS_DELAY = 0.2
-local MAX_CODES = 25
 local MAX_SAFE_INTEGER = 9007199254740991
 local AUTH_FAILURE_DELAY = 5
 local OUTFIT_BUSY_RETRY_DELAYS = { 2, 4, 8 }
@@ -64,24 +36,14 @@ local LOOKUP_MIN_INTERVAL = 1
 local LOOKUP_MAX_INTERVAL = 4
 
 local PlayerGui = SHOW_LOG_GUI and Player:WaitForChild("PlayerGui", 8) or nil
-local CommunityRemote, CatalogGuiRemote, UpdateStatusRemote
+local CommunityRemote
 local clientId = nil
 local clientIdRequested = false
-local requireCharacterReset = false
-local workerReadyAt = 0
 local busyStreak = 0
 local lookupInterval = LOOKUP_MIN_INTERVAL
 local nextLookupAt = 0
 local successfulLookups = 0
-local lastRequestId = nil
-
 local active = true
-local currentIdToken = nil
-local tokenExpiresAt = 0
-local refreshToken = nil
-local resetNeeded = false
-local lastWorkFinishedAt = 0
-
 local MY_USER_ID = tostring(Player.UserId)
 local WORKER_INSTANCE_ID = MY_USER_ID .. ":" .. HttpService:GenerateGUID(false)
 
@@ -91,39 +53,6 @@ local log
 local function responseOk(response)
 	local status = tonumber(response and response.StatusCode) or 0
 	return status >= 200 and status < 300
-end
-
-local function expired(data)
-	return typeof(data) == "table" and tonumber(data.expiresAt) ~= nil
-		and tonumber(data.expiresAt) <= DateTime.now().UnixTimestampMillis
-end
-
-local function retryableResult(result)
-	if typeof(result) ~= "table" or typeof(result.error) ~= "string" then return false end
-	return result.retryable == true
-		or result.error == "CAC is on cooldown. Please wait before importing again."
-		or result.error == "The outfit service is busy. Please try again shortly."
-end
-
-local function attemptCount(current)
-	local value = tonumber(current.attempts)
-	return value and value == value and value >= 0 and value < math.huge and math.floor(value) or 0
-end
-
-local function claimAvailable(current)
-	if typeof(current) ~= "table" or expired(current) then
-		return false
-	end
-	if current.result ~= nil and not (retryableResult(current.result) and attemptCount(current) < MAX_JOB_ATTEMPTS) then return false end
-	local retryAfter = tonumber(current.retryAfter)
-	if retryAfter and retryAfter > DateTime.now().UnixTimestampMillis then return false end
-	if current.result ~= nil and current.processing ~= true then return true end
-	local claimedAt = tonumber(current.claimedAt)
-	if claimedAt and claimedAt > 100000000000 then
-		claimedAt = claimedAt / 1000
-	end
-	local timedOut = claimedAt and current.claimedBy and os.time() - claimedAt >= CLAIM_TIMEOUT
-	return not (current.claimedBy or current.processing) or timedOut == true
 end
 
 local function roundNumber(value, decimals)
@@ -277,8 +206,8 @@ log = createCleanLogger()
 log("Starting CAC worker " .. WORKER_VERSION .. " - " .. WORKER_INSTANCE_ID)
 
 local function initializeWorker()
-	if not (FIREBASE_URL:match("^https://[^/]+/$") and API_KEY ~= "") then
-		log("Startup stopped: Firebase configuration is missing. Use the generated configured file.")
+	if typeof(config.queueToken) ~= "string" or #config.queueToken < 32 then
+		log("Missing VPS worker token")
 		return false
 	end
 	log("Waiting for CAC game remotes")
@@ -286,12 +215,6 @@ local function initializeWorker()
 	if not active then return false end
 	CommunityRemote = events and events:WaitForChild("CommunityOutfitsRemote", 30)
 	if not active then return false end
-	-- Current client scripts use Events.CatalogGuiRemote. The root location
-	-- is retained only for older deployments. Direct JSON reads do not need it.
-	CatalogGuiRemote = (events and events:FindFirstChild("CatalogGuiRemote"))
-		or ReplicatedStorage:FindFirstChild("CatalogGuiRemote")
-	if not active then return false end
-	UpdateStatusRemote = events and events:FindFirstChild("UpdatePlayerStatus")
 	if not CommunityRemote then
 		log("Startup stopped: CAC remotes were not found. Join the CAC game before starting this script.")
 		return false
@@ -341,11 +264,6 @@ local function performJsonRequest(method, url, body, extraHeaders, maxAttempts)
 				return ok and decoded or nil, response
 			end
 
-			if (status == 401 or status == 403) and string.sub(url, 1, #FIREBASE_URL) == FIREBASE_URL then
-				currentIdToken = nil
-				tokenExpiresAt = 0
-			end
-
 			if status ~= 408 and status ~= 429 and status < 500 then
 				break
 			end
@@ -357,253 +275,6 @@ local function performJsonRequest(method, url, body, extraHeaders, maxAttempts)
 	end
 
 	return nil, lastResponse
-end
-
-local function refreshAuthToken()
-	log("Refreshing Firebase token")
-	local data
-	if refreshToken then
-		data = performJsonRequest("POST", "https://securetoken.googleapis.com/v1/token?key=" .. API_KEY,
-			"grant_type=refresh_token&refresh_token=" .. HttpService:UrlEncode(refreshToken), {
-				["Content-Type"] = "application/x-www-form-urlencoded",
-			})
-	else
-		data = performJsonRequest("POST", "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=" .. API_KEY, {
-			returnSecureToken = true,
-		})
-	end
-
-	if typeof(data) ~= "table" or not (data.idToken or data.id_token) then
-		log("Firebase auth failed")
-		return false
-	end
-
-	currentIdToken = data.idToken or data.id_token
-	refreshToken = data.refreshToken or data.refresh_token or refreshToken
-	local lifetime = tonumber(data.expiresIn or data.expires_in) or 3600
-	tokenExpiresAt = os.clock() + math.max(1, lifetime - math.min(AUTH_REFRESH_MARGIN, lifetime / 2))
-	log("Token refreshed")
-	return true
-end
-
-local function ensureAuthToken()
-	if currentIdToken and os.clock() < tokenExpiresAt then
-		return true
-	end
-
-	return refreshAuthToken()
-end
-
-local function getRequests()
-	if not ensureAuthToken() then
-		return nil
-	end
-
-	local data, response = performJsonRequest("GET", FIREBASE_URL .. "requests.json?auth=" .. currentIdToken)
-	if not responseOk(response) then
-		log("Queue unavailable (HTTP " .. tostring(response and response.StatusCode or "network error") .. ")")
-		return nil
-	end
-	return typeof(data) == "table" and data or {}
-end
-
-local function getResponseHeader(response, wantedName)
-	for name, value in pairs((response and response.Headers) or {}) do
-		if string.lower(tostring(name)) == string.lower(wantedName) then
-			return value
-		end
-	end
-	return nil
-end
-
-local function tryClaimPath(relativePath, expiresAt)
-	if (expiresAt and expiresAt <= DateTime.now().UnixTimestampMillis) or not ensureAuthToken() then
-		return false
-	end
-
-	local url = FIREBASE_URL .. relativePath .. ".json?auth=" .. currentIdToken
-	local current, getResponse = performJsonRequest("GET", url, nil, {
-		["X-Firebase-ETag"] = "true",
-	})
-	if not claimAvailable(current) then
-		return false
-	end
-
-	local claimedAt = tonumber(current.claimedAt)
-	if claimedAt and claimedAt > 100000000000 then
-		claimedAt = claimedAt / 1000
-	end
-	local timedOut = claimedAt and current.claimedBy and (os.time() - claimedAt >= CLAIM_TIMEOUT) or false
-
-	local etag = getResponseHeader(getResponse, "ETag")
-	if not etag then
-		log("Claim failed (no Firebase ETag) -> " .. relativePath)
-		return false
-	end
-
-	local claimId = HttpService:GenerateGUID(false)
-	current.attempts = attemptCount(current) + 1
-	current.claimedBy = MY_USER_ID
-	current.claimId = claimId
-	current.workerInstanceId = WORKER_INSTANCE_ID
-	current.workerVersion = WORKER_VERSION
-	current.claimedAt = { [".sv"] = "timestamp" }
-	current.processing = true
-	current.result = nil
-	current.retryAfter = nil
-	current.finishedAt = nil
-
-	local _, putResponse = performJsonRequest("PUT", url, current, {
-		["if-match"] = etag,
-	}, 1)
-	if not responseOk(putResponse) then
-		if putResponse and putResponse.StatusCode == 412 then
-			log("Claim lost race -> " .. relativePath)
-		end
-		return false
-	end
-
-	log((timedOut and "Reclaimed timed out -> " or "Claimed -> ") .. relativePath)
-	return claimId
-end
-
-local function tryClaim(requestId, expiresAt)
-	return tryClaimPath("requests/" .. requestId, expiresAt)
-end
-
-local function tryClaimJob(requestId, jobId, expiresAt)
-	return tryClaimPath("requests/" .. requestId .. "/jobs/" .. jobId, expiresAt)
-end
-
-local function updateClaimPath(relativePath, claimId, expiresAt, update)
-	for _ = 1, 2 do
-		if expiresAt and expiresAt <= DateTime.now().UnixTimestampMillis then
-			return false
-		end
-		if not ensureAuthToken() then
-			continue
-		end
-
-		local url = FIREBASE_URL .. relativePath .. ".json?auth=" .. currentIdToken
-		local current, getResponse = performJsonRequest("GET", url, nil, {
-			["X-Firebase-ETag"] = "true",
-		})
-		if typeof(current) ~= "table" or current.claimedBy ~= MY_USER_ID
-			or current.claimId ~= claimId or current.result ~= nil or expired(current) then
-			return false
-		end
-
-		local etag = getResponseHeader(getResponse, "ETag")
-		if not etag then
-			return false
-		end
-
-		update(current)
-
-		local _, putResponse = performJsonRequest("PUT", url, current, {
-			["if-match"] = etag,
-		}, 1)
-		if responseOk(putResponse) then
-			return true, current
-		end
-		if not putResponse or putResponse.StatusCode ~= 412 then
-			return false
-		end
-	end
-	return false
-end
-
-local function completeClaimPath(relativePath, payload, claimId, expiresAt)
-	return updateClaimPath(relativePath, claimId, expiresAt, function(current)
-		current.result = payload
-		current.processing = false
-		current.retryAfter = nil
-		current.lastError = nil
-		current.finishedAt = os.time()
-	end)
-end
-
-local function deferClaimPath(relativePath, payload, claimId, expiresAt)
-	local saved, current = updateClaimPath(relativePath, claimId, expiresAt, function(record)
-		record.processing = false
-		if attemptCount(record) >= MAX_JOB_ATTEMPTS then
-			record.result = { error = "The outfit service is still busy after several attempts. Please try again shortly." }
-			record.finishedAt = os.time()
-			return
-		end
-		local delay = OUTFIT_BUSY_RETRY_DELAYS[math.max(1, attemptCount(record))] or OUTFIT_BUSY_RETRY_DELAYS[#OUTFIT_BUSY_RETRY_DELAYS]
-		record.result = nil
-		record.lastError = payload.error
-		record.retryAfter = DateTime.now().UnixTimestampMillis + delay * 1000
-		record.claimedBy, record.claimId, record.claimedAt = nil, nil, nil
-		record.workerInstanceId = nil
-	end)
-	return saved, saved and current.result == nil
-end
-
-local function sendResult(requestId, payload, claimId, expiresAt)
-	if completeClaimPath("requests/" .. requestId, payload, claimId, expiresAt) then
-		log("Result sent for " .. requestId)
-	else
-		log("Failed to send result for " .. requestId)
-	end
-end
-
-local function sendJobResult(requestId, jobId, payload, claimId, expiresAt)
-	local sent = completeClaimPath("requests/" .. requestId .. "/jobs/" .. jobId, payload, claimId, expiresAt)
-	log((sent and "Job result sent for " or "Failed to send job result for ") .. requestId .. "/" .. jobId)
-	return sent
-end
-
-local function forceResetCharacter()
-	if not CatalogGuiRemote then return end
-	pcall(function()
-		CatalogGuiRemote:InvokeServer({
-			Action = "MorphIntoPlayer",
-			UserId = Player.UserId,
-			RigType = Enum.HumanoidRigType.R15,
-		})
-	end)
-	pcall(function()
-		if UpdateStatusRemote then
-			UpdateStatusRemote:FireServer("None")
-		end
-	end)
-	log("Character reset")
-end
-
-local function getCharacterHumanoid(timeoutSeconds)
-	local deadline = os.clock() + (timeoutSeconds or 3)
-	repeat
-		local character = Player.Character
-		if character and character.Parent then
-			local humanoid = character:FindFirstChildOfClass("Humanoid")
-			if humanoid then
-				return character, humanoid
-			end
-		end
-		task.wait(0.05)
-	until os.clock() >= deadline
-
-	return nil, nil
-end
-
-local function getHumanoidDescriptionObject(humanoid, timeoutSeconds)
-	local deadline = os.clock() + (timeoutSeconds or 2)
-	repeat
-		if not humanoid then
-			break
-		end
-
-		local description = humanoid:FindFirstChild("HumanoidDescription")
-		if description and description:IsA("HumanoidDescription") then
-			return description
-		end
-
-		task.wait(0.05)
-	until os.clock() >= deadline
-
-	return nil
 end
 
 local function getAccessoryTypeName(accessoryType)
@@ -651,111 +322,6 @@ local function serializeAccessories(description)
 	end)
 
 	return result
-end
-
-local function getAccessoryFingerprint(description)
-	local accessories = serializeAccessories(description)
-	local parts = {}
-	for _, accessory in ipairs(accessories) do
-		parts[#parts + 1] = table.concat({
-			tostring(accessory.assetId or 0),
-			tostring(accessory.type or "Hat"),
-			tostring(accessory.isLayered and true or false),
-			tostring(accessory.order or 0),
-			tostring(accessory.puffiness or 0),
-		}, "|")
-	end
-
-	return table.concat(parts, ",")
-end
-
-local function buildDescriptionFingerprint(humanoid, description)
-	if not humanoid or not description then
-		return nil
-	end
-
-	return table.concat({
-		humanoid.RigType.Name,
-		tostring(description.Shirt or 0),
-		tostring(description.Pants or 0),
-		tostring(description.GraphicTShirt or 0),
-		tostring(description.Head or 0),
-		tostring(description.Torso or 0),
-		tostring(description.LeftArm or 0),
-		tostring(description.RightArm or 0),
-		tostring(description.LeftLeg or 0),
-		tostring(description.RightLeg or 0),
-		tostring(description.Face or 0),
-		description.HeadColor:ToHex(),
-		description.TorsoColor:ToHex(),
-		description.LeftArmColor:ToHex(),
-		description.RightArmColor:ToHex(),
-		description.LeftLegColor:ToHex(),
-		description.RightLegColor:ToHex(),
-		tostring(roundNumber(description.HeightScale or 0, 4)),
-		tostring(roundNumber(description.WidthScale or 0, 4)),
-		tostring(roundNumber(description.HeadScale or 0, 4)),
-		tostring(roundNumber(description.DepthScale or 0, 4)),
-		tostring(roundNumber(description.ProportionScale or 0, 4)),
-		tostring(roundNumber(description.BodyTypeScale or 0, 4)),
-		tostring(description.WalkAnimation or 0),
-		tostring(description.RunAnimation or 0),
-		tostring(description.JumpAnimation or 0),
-		tostring(description.IdleAnimation or 0),
-		tostring(description.FallAnimation or 0),
-		tostring(description.SwimAnimation or 0),
-		tostring(description.ClimbAnimation or 0),
-		tostring(description.MoodAnimation or 0),
-		getAccessoryFingerprint(description),
-	}, ";")
-end
-
-local function waitForFreshDescription(beforeFingerprint, applied)
-	local deadline = os.clock() + APPLY_WAIT_WINDOW
-	local bestHumanoid = nil
-	local bestDescription = nil
-	local changedHumanoid = nil
-	local changedDescription = nil
-	local lastChangedFingerprint = nil
-	local stablePolls = 0
-
-	repeat
-		local _, humanoid = getCharacterHumanoid(0.8)
-		if humanoid then
-			local description = getHumanoidDescriptionObject(humanoid, 0.25)
-			if description then
-				local fingerprint = buildDescriptionFingerprint(humanoid, description)
-				bestHumanoid = humanoid
-				bestDescription = description
-
-				-- A confirmed application can also be the exact same outfit.
-				if fingerprint ~= beforeFingerprint or (applied and applied.fingerprint == fingerprint) then
-					changedHumanoid = humanoid
-					changedDescription = description
-
-					if fingerprint == lastChangedFingerprint then
-						stablePolls = stablePolls + 1
-					else
-						lastChangedFingerprint = fingerprint
-						stablePolls = 1
-					end
-
-					if stablePolls >= APPLY_STABLE_POLLS then
-						task.wait(0.08)
-						return changedHumanoid, changedDescription
-					end
-				end
-			end
-		end
-
-		task.wait(APPLY_POLL_STEP)
-	until os.clock() >= deadline
-
-	if changedHumanoid and changedDescription then
-		return changedHumanoid, changedDescription
-	end
-
-	return bestHumanoid, bestDescription
 end
 
 local ANIMATION_PROPERTIES = {
@@ -1007,224 +573,58 @@ local function processSingleOutfit(hexCode, requesterName, expiresAt, deferWhenB
 	local fetchStarted = os.clock()
 	local outfitInfo, fetchError, retryable = fetchOutfitInfo(code, expiresAt, deferWhenBusy)
 	if not outfitInfo then return { error = fetchError, retryable = retryable or nil } end
-	local fetchSeconds = os.clock() - fetchStarted
 	local converted, direct, conversionError = pcall(outfitInfoToResult, outfitInfo)
 	if converted and direct then
 		log(string.format("Outfit read directly in %.2fs; no avatar change", os.clock() - fetchStarted))
 		return direct
 	end
-	log("Using character fallback: " .. (converted and conversionError or "outfit conversion unavailable"))
-	if not CatalogGuiRemote then return { error = "This outfit requires the character fallback, but CatalogGuiRemote is unavailable" } end
-
-	local _, humanoidBefore = getCharacterHumanoid(3)
-	if not humanoidBefore then
-		return { error = "Humanoid not found" }
-	end
-
-	local beforeDescription = getHumanoidDescriptionObject(humanoidBefore, 1.5)
-	if not beforeDescription then
-		return { error = "No HumanoidDescription" }
-	end
-
-	local beforeFingerprint = buildDescriptionFingerprint(humanoidBefore, beforeDescription)
-
-	local applied = {}
-	local appliedConnection
-	-- Some game/client versions deliver this signal; others use the existing
-	-- description polling fallback. Never assume the signal will be delivered.
-	pcall(function()
-		appliedConnection = humanoidBefore.ApplyDescriptionFinished:Connect(function(description)
-			local ok, fingerprint = pcall(buildDescriptionFingerprint, humanoidBefore, description)
-			if ok then applied.fingerprint = fingerprint end
-		end)
-	end)
-	local wearStarted = os.clock()
-	requireCharacterReset = true
-	local wearSuccess = pcall(function()
-		CommunityRemote:InvokeServer({
-			Action = "WearCommunityOutfit",
-			OutfitInfo = outfitInfo,
-		})
-	end)
-	if not wearSuccess then
-		if appliedConnection then appliedConnection:Disconnect() end
-		return { error = "Failed to wear outfit" }
-	end
-	local wearSeconds = os.clock() - wearStarted
-
-	local settleStarted = os.clock()
-	task.wait(0.05)
-
-	local readOk, humanoidAfter, descriptionAfter = pcall(waitForFreshDescription, beforeFingerprint, applied)
-	if appliedConnection then appliedConnection:Disconnect() end
-	if not readOk then
-		return { error = "Failed to read outfit description" }
-	end
-	log(string.format("Outfit timing: fetch %.2fs / apply %.2fs / settle %.2fs",
-		fetchSeconds, wearSeconds, os.clock() - settleStarted))
-	if not humanoidAfter or not descriptionAfter then
-		local _, fallbackHumanoid = getCharacterHumanoid(1.5)
-		local fallbackDescription = fallbackHumanoid and getHumanoidDescriptionObject(fallbackHumanoid, 0.5) or nil
-		if fallbackHumanoid and fallbackDescription then
-			local fallback = descriptionToResult(fallbackHumanoid, fallbackDescription)
-			log("Done - fallback read - " .. tostring(#(((fallback.Accessories or {}).Other) or {})) .. " accessories")
-			return fallback
-		end
-		return { error = "Failed to read outfit" }
-	end
-
-	local result = descriptionToResult(humanoidAfter, descriptionAfter)
-	log("Done - " .. tostring(#(((result.Accessories or {}).Other) or {})) .. " accessories")
-	return result
+	log("Cannot verify this outfit: " .. tostring(converted and conversionError or "conversion unavailable"))
+	return { error = "This outfit could not be verified from its code." }
 end
 
-local function requesterLabel(data)
-	-- The label is only for logs. A Discord ID is not a Roblox user ID, so
-	-- avoid a potentially slow name lookup when username is absent in v2.
-	return tostring(data.username or data.userId or "unknown")
+local function queuePost(body, attempts)
+	return performJsonRequest("POST", "https://outfity.lol/api/cac/agent", body,
+		{ Authorization = "Bearer " .. config.queueToken }, attempts)
 end
 
-local function processRequest(requestId, data, claimId)
-	local result = {}
-	local codes = data.codes or (data.code and { data.code }) or {}
-	local count = math.min(#codes, MAX_CODES)
-	for index = 1, count do
-		if not active or expired(data) then return end
-		local ok, outfit = pcall(processSingleOutfit, codes[index], requesterLabel(data), tonumber(data.expiresAt))
-		result["outfit" .. index] = ok and outfit or { error = "Failed to process outfit" }
-		if index < count then task.wait(BETWEEN_OUTFITS_DELAY) end
+local function pollOnce()
+	-- A lost claim response is recovered by the server lease, never by guessing a job ID.
+	local reply, response = queuePost({action = "claim"}, 1)
+	if not responseOk(response) or typeof(reply) ~= "table" then
+		log("Queue unavailable (HTTP " .. tostring(response and response.StatusCode or "network error") .. ")")
+		return AUTH_FAILURE_DELAY
 	end
-	-- Publish before resetting the character; resetting is not part of the result.
-	sendResult(requestId, result, claimId, tonumber(data.expiresAt))
-	lastWorkFinishedAt = os.clock()
-	resetNeeded = resetNeeded or requireCharacterReset
-	requireCharacterReset = false
-end
-
-local function processJob(requestId, jobId, requestData, jobData, claimId)
-	if not active or expired(requestData) then return end
-	local started = os.clock()
-	local ok, result = pcall(processSingleOutfit, jobData.code, requesterLabel(requestData), tonumber(requestData.expiresAt), true)
-	if not ok then result = { error = "Failed to process outfit" } end
-	local sent, deferred
-	if retryableResult(result) then
-		sent, deferred = deferClaimPath("requests/" .. requestId .. "/jobs/" .. jobId, result, claimId, tonumber(requestData.expiresAt))
-		-- Back off this worker across jobs, not just the individual job lease.
-		-- Otherwise a large batch keeps probing the same busy server every 2s.
+	local job = reply.job
+	if typeof(job) ~= "table" then return POLL_INTERVAL end
+	local ok, result = pcall(processSingleOutfit, job.code, job.requestId, job.expiresAt, true)
+	if not ok then result = {error = "Failed to read this outfit"} end
+	local _, saved = queuePost({
+		action = "finish", requestId = job.requestId, position = job.position,
+		code = job.code, lease = job.lease, result = result,
+	}, HTTP_MAX_ATTEMPTS)
+	log(responseOk(saved) and ("Saved " .. job.code) or ("Save unconfirmed for " .. job.code))
+	if result.retryable then
 		busyStreak = math.min(busyStreak + 1, #OUTFIT_BUSY_RETRY_DELAYS)
-		local pause = OUTFIT_BUSY_RETRY_DELAYS[busyStreak]
-		workerReadyAt = os.clock() + pause
-		log("Outfit service busy; worker resting for " .. tostring(pause) .. "s")
-	else
-		busyStreak = 0
-		sent = sendJobResult(requestId, jobId, result, claimId, tonumber(requestData.expiresAt))
+		return OUTFIT_BUSY_RETRY_DELAYS[busyStreak]
 	end
-	lastWorkFinishedAt = os.clock()
-	resetNeeded = resetNeeded or requireCharacterReset
-	requireCharacterReset = false
-	log(string.format("Job finished in %.2fs; %s", os.clock() - started, deferred and "queued for retry" or (sent and "result saved" or "result not saved")))
+	busyStreak = 0
+	return responseOk(saved) and 0 or AUTH_FAILURE_DELAY
 end
 
-local function sortedRequests(requests)
-	local entries = {}
-	for id, data in pairs(requests) do
-		if typeof(id) == "string" and id:match("^[%w_-]+$") and typeof(data) == "table"
-			and (data.result == nil or typeof(data.jobs) == "table") and not expired(data) then
-			entries[#entries + 1] = { id = id, data = data }
-		end
-	end
-	table.sort(entries, function(a, b)
-		local left, right = tonumber(a.data.requestedAt) or 0, tonumber(b.data.requestedAt) or 0
-		return left < right or (left == right and a.id < b.id)
-	end)
-	return entries
-end
-
-local function processQueue(requests)
-	if os.clock() < workerReadyAt then return false end
-	local entries = sortedRequests(requests)
-	local start = 1
-	for index, entry in ipairs(entries) do
-		if entry.id == lastRequestId then start = index % #entries + 1; break end
-	end
-	for offset = 0, #entries - 1 do
-		local entry = entries[(start + offset - 1) % #entries + 1]
-		local requestId, data = entry.id, entry.data
-		if not active then return end
-		local expiresAt = tonumber(data.expiresAt)
-		if typeof(data.jobs) == "table" then
-			-- Claim only one job at a time. Rotate across requests on the next
-			-- pass so a five-code batch cannot monopolize this worker.
-			for index = 1, MAX_CODES do
-				if not active or expired(data) then break end
-				local jobId = "outfit" .. index
-				local job = data.jobs[jobId]
-				if typeof(job) == "table" and job.code and claimAvailable(job) then
-					local claimId = tryClaimJob(requestId, jobId, expiresAt)
-					if claimId then
-						lastRequestId = requestId
-						processJob(requestId, jobId, data, job, claimId)
-						return true
-					end
-				end
-			end
-		else
-			local codes = data.codes or (data.code and { data.code }) or {}
-			if typeof(codes) == "table" and #codes > 0 and claimAvailable(data) then
-				local claimId = tryClaim(requestId, expiresAt)
-				if claimId then
-					lastRequestId = requestId
-					processRequest(requestId, data, claimId)
-					return true
-				end
-			end
-		end
-	end
-	return false
-end
-
--- Start worker. Tests replace this section with isolated service mocks.
 if not initializeWorker() then return end
-task.spawn(function()
-	local ok = pcall(optimizeGraphics)
-	if not ok then log("Optional graphics optimizations were unavailable") end
-end)
-
+task.spawn(function() pcall(optimizeGraphics) end)
 local idleConnection = Player.Idled:Connect(function()
-	if not active then return end
-	pcall(function()
+	if active then pcall(function()
 		VirtualUser:CaptureController()
 		VirtualUser:ClickButton2(Vector2.new())
-	end)
+	end) end
 end)
-
 task.spawn(function()
-	log("Listener active - poll " .. tostring(POLL_INTERVAL) .. "s")
+	log("VPS queue ready")
 	while active do
-		if os.clock() < workerReadyAt then
-			task.wait(math.min(POLL_INTERVAL, workerReadyAt - os.clock()))
-			continue
-		end
-		local started = os.clock()
-		local didWork = false
-		local ok, requests = pcall(getRequests)
-		if ok and requests then
-			local processed, worked = pcall(processQueue, requests)
-			didWork = processed and worked == true
-			if not processed then log("Queue processing failed; retrying on the next poll") end
-		else
-			-- Do not hammer auth/Firebase every 400ms during an outage or denial.
-			task.wait(AUTH_FAILURE_DELAY)
-		end
-		if active and resetNeeded and os.clock() - lastWorkFinishedAt >= 1 then
-			forceResetCharacter()
-			resetNeeded = false
-		end
-		local remaining = POLL_INTERVAL - (os.clock() - started)
-		if active then task.wait(didWork and 0 or math.max(0, remaining)) end
+		local ok, delay = pcall(pollOnce)
+		if not ok then log("Queue request interrupted") end
+		task.wait(ok and delay or AUTH_FAILURE_DELAY)
 	end
 	idleConnection:Disconnect()
-	log("Worker stopped")
 end)
-
-log("CAC ready - " .. WORKER_VERSION .. " - paced lookups, fair queue and retry handoffs")
